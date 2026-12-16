@@ -10,6 +10,7 @@ import pyproj
 import warnings
 import glob
 from scipy.spatial import KDTree
+import sklearn
 
 def interp_scipy(x, xp, fp):
     f = scipy.interpolate.interp1d(xp, fp, kind="linear", fill_value="extrapolate")
@@ -404,7 +405,7 @@ def load_barra_variable(vname, t1, t2, domain_id, freq, lat_slice, lon_slice, ch
         if smooth_axes is not None:
             for ax in smooth_axes:
                 chunks[ax] = -1
-            smooth_axes = (np.where(np.in1d(da.isel(time=0).dims,smooth_axes))[0])
+            smooth_axes = (np.where(np.isin(da.isel(time=0).dims,smooth_axes))[0])
         else:
             chunks["lon"] = -1
             chunks["lat"] = -1
@@ -497,7 +498,7 @@ def load_barpa_variable(vname, t1, t2, domain_id, freq, driving_model, scenario,
         if smooth_axes is not None:
             for ax in smooth_axes:
                 chunks[ax] = -1
-            smooth_axes = (np.where(np.in1d(da.isel(time=0).dims,smooth_axes))[0])
+            smooth_axes = (np.where(np.isin(da.isel(time=0).dims,smooth_axes))[0])
         else:
             chunks["lon"] = -1
             chunks["lat"] = -1
@@ -729,7 +730,7 @@ def load_aus2200_variable(vname, t1, t2, exp_id, lon_slice, lat_slice, freq, hgt
         if smooth_axes is not None:
             for ax in smooth_axes:
                 chunks[ax] = -1
-            smooth_axes = (np.where(np.in1d(da.isel(time=0).dims,smooth_axes))[0])
+            smooth_axes = (np.where(np.isin(da.isel(time=0).dims,smooth_axes))[0])
         else:
             chunks["lev"] = -1
             chunks["lat"] = -1
@@ -834,9 +835,16 @@ def get_weights(x, p=4, q=2, R=5, slope=-1, r=10000):
     m1 = -slope/p
     m2 = -slope/q
     S = m1 + m2
-    y = da.where(x>R,  m1 * (x / R) ** (-p), S - m2 * (x / R) ** (q))
-    y = da.where(x==0, np.nan, y)
-    y = da.where(x>r, 0, y)
+    #Dispatch to numpy or dask.array depending on input type. This matters when get_weights() is
+    #called on plain NumPy arrays from within a function that is itself already running as a task
+    #on a dask distributed worker (e.g. _compute_coastline_angle_tile): using da.where() in that
+    #situation causes dask to auto-detect the active distributed client and submit the where/
+    #getitem/finalize operations as new tasks back to the scheduler, producing many small spurious
+    #tasks, instead of just computing locally with NumPy.
+    xp = da if isinstance(x, da.Array) else np
+    y = xp.where(x>R,  m1 * (x / R) ** (-p), S - m2 * (x / R) ** (q))
+    y = xp.where(x==0, np.nan, y)
+    y = xp.where(x>r, 0, y)
     return y
 
 def smooth_angles(angles,sigma):
@@ -849,7 +857,22 @@ def smooth_angles(angles,sigma):
     z = np.rad2deg(np.angle(scipy.ndimage.gaussian_filter(z, sigma))) % 360
     return xr.DataArray(z,dims=angles.dims,coords=angles.coords)
 
-def get_coastline_angle_kernel(lsm=None,R=20,latlon_chunk_size=10,k=0,compute=True,path_to_load=None,save=False,path_to_save=None,lat_slice=None,lon_slice=None,smooth=False,sigma=4):
+def get_coastline_angle_kernel(
+    lsm=None,
+    R=20,
+    latlon_chunk_size=10,
+    k=0,
+    compute=True,
+    path_to_load=None,
+    save=False,
+    path_to_save=None,
+    lat_slice=None,
+    lon_slice=None,
+    smooth=False,
+    sigma=4,
+    dist_method="geod",
+    interp_over_coastline=False
+):
 
     """
     If compute is True, calculate the dominant coastline angle for each point in the domain based on a land-sea mask.
@@ -886,6 +909,10 @@ def get_coastline_angle_kernel(lsm=None,R=20,latlon_chunk_size=10,k=0,compute=Tr
         Whether to smooth the interpolated angles output using a Gaussian filter.
     sigma : float, default=4
         Sigma value for the Gaussian filter if smoothing.
+    dist_method : str, default="geod"
+        Method to calculate distances and angles between points. Options are "geod" (using pyproj.Geod) or "haversine" (using the haversine formula). Haversine is faster but less accurate for large distances.
+    interp_over_coastline : bool, default=False
+        Whether to interpolate over the coastline to fill in gaps in the angle output. If False, the coastline points will be NaN.
 
     Returns
     -------
@@ -903,7 +930,7 @@ def get_coastline_angle_kernel(lsm=None,R=20,latlon_chunk_size=10,k=0,compute=Tr
         
     if compute:
 
-        assert np.in1d([0,1],np.unique(lsm)).all(), "Land-sea mask must be binary"
+        assert np.isin([0,1],np.unique(lsm)).all(), "Land-sea mask must be binary"
         
         warnings.simplefilter("ignore")
 
@@ -942,14 +969,15 @@ def get_coastline_angle_kernel(lsm=None,R=20,latlon_chunk_size=10,k=0,compute=Tr
             if k is None:
                 dx = np.abs(lon[1]-lon[0]) * 100 #Approx km per degree at equator
                 k = int(1000 * (25/dx))
+                print(f"INFO: k not specified, using k={k} based on grid spacing of {dx} km")
 
             #Define coastline lat lon points from the coastline mask and define NN lookup
             coast_x, coast_y = np.where(coast_label)
-            coast_lon = lon[coast_y]
-            coast_lat = lat[coast_x]
+            coast_lon = lon[coast_y].astype(np.float32)
+            coast_lat = lat[coast_x].astype(np.float32)
             coast_X = np.array([coast_lat, coast_lon]).T
-            coast_kdt = scipy.spatial.KDTree(coast_X)
-            _,coast_ind = coast_kdt.query(np.array([yy.flatten(),xx.flatten()]).T, k)
+            coast_balltree = sklearn.neighbors.BallTree(np.deg2rad(coast_X),metric="haversine")
+            _,coast_ind = coast_balltree.query(np.deg2rad(np.array([yy.flatten(),xx.flatten()]).T), k)
             target_lon_coast = coast_lon[coast_ind.reshape((lat.shape[0],lon.shape[0])+(k,))]
             target_lat_coast = coast_lat[coast_ind.reshape((lat.shape[0],lon.shape[0])+(k,))]        
 
@@ -959,20 +987,33 @@ def get_coastline_angle_kernel(lsm=None,R=20,latlon_chunk_size=10,k=0,compute=Tr
             xx_t_rep = da.array(target_lon_coast).rechunk({0:-1,1:-1,2:latlon_chunk_size})
             yy_t_rep = da.array(target_lat_coast).rechunk({0:-1,1:-1,2:latlon_chunk_size})        
 
+        print(f"INFO: Calculating distances and angles between coastline points and all other points, using arrays of shape {xx_t_rep.shape}...")
+
         #Calculate the distance and angle between coastal points and all other points using pyproj, then convert to complex space.
-        geod = pyproj.Geod(ellps="WGS84")
-        def calc_dist(lon1,lat1,lon2,lat2):
-            fa,_,d = geod.inv(lon1,lat1,lon2,lat2)
-            return d/1e3 * np.exp(1j * np.deg2rad(fa))
-        
-        stack = da.map_blocks(
-                    calc_dist,
-                    xx_t_rep,
-                    yy_t_rep,
-                    xx_rep,
-                    yy_rep,
-                    dtype=np.complex64,
-                    meta=np.array((), dtype=np.complex64))
+        if dist_method == "geod":
+
+            geod = pyproj.Geod(ellps="WGS84")
+
+            def calc_dist(lon1,lat1,lon2,lat2):
+                fa,_,d = geod.inv(lon1,lat1,lon2,lat2)
+                return d/1e3 * np.exp(1j * np.deg2rad(fa))
+            
+            stack = da.map_blocks(
+                        calc_dist,
+                        xx_t_rep,
+                        yy_t_rep,
+                        xx_rep,
+                        yy_rep,
+                        dtype=np.complex64,
+                        meta=np.array((), dtype=np.complex64))
+
+        elif dist_method == "haversine":
+
+            stack = haversine_dist_bearing(xx_t_rep, yy_t_rep, xx_rep, yy_rep).astype(np.complex64)
+
+        else:
+            raise ValueError("Invalid distance method. Must be 'geod' or 'haversine'")
+
         del xx_t_rep, yy_t_rep, yy_rep, xx_rep
         
         #Move axes around for convenience later
@@ -986,7 +1027,7 @@ def get_coastline_angle_kernel(lsm=None,R=20,latlon_chunk_size=10,k=0,compute=Tr
 
         #Take the weighted mean and convert complex numbers to an angle and magnitude
         print("INFO: Take the weighted mean and convert complex numbers to an angle and magnitude...")
-        mean_angles = da.mean((weights*stack), axis=0).persist()
+        mean_angles = da.mean((weights*stack), axis=0)
         mean_abs = da.abs(mean_angles)
         mean_angles = da.angle(mean_angles)    
 
@@ -995,14 +1036,14 @@ def get_coastline_angle_kernel(lsm=None,R=20,latlon_chunk_size=10,k=0,compute=Tr
 
         #Calculate the weighted circular variance
         print("INFO: Calculating the sum of the weights...")
-        total_weight = da.sum(weights, axis=0).persist()
+        total_weight = da.sum(weights, axis=0)
         print("INFO: Calculating variance...")
-        variance = (1 - da.abs(da.sum( (weights/total_weight) * (stack / stack_abs), axis=0))).persist()
-        del stack, weights, total_weight 
+        variance = (1 - da.abs(da.sum( (weights/total_weight) * (stack / stack_abs), axis=0)))
+        del stack, weights, total_weight
 
         #Calculate minimum distance to the coast
         print("INFO: Calculating minimum distance to the coast...")
-        min_coast_dist = stack_abs.min(axis=0).persist()
+        min_coast_dist = stack_abs.min(axis=0)
 
         #Convert angles to degrees, and from bearing to orientation of coastline.
         #Also create an xr dataarray object
@@ -1021,13 +1062,7 @@ def get_coastline_angle_kernel(lsm=None,R=20,latlon_chunk_size=10,k=0,compute=Tr
             "angle":angle_da,
             "variance":var_da,
             "coast":coast,
-            "mean_abs":mean_abs,
-            "mean_angles":mean_angles,
             "min_coast_dist":min_coast_dist})
-
-        #Do the interpolation across the coastline
-        angle_ds = interpolate_angles(angle_ds)
-        angle_ds = interpolate_variance(angle_ds)
 
         #Attributes
         angle_ds["angle"] = angle_ds["angle"].assign_attrs(
@@ -1054,17 +1089,22 @@ def get_coastline_angle_kernel(lsm=None,R=20,latlon_chunk_size=10,k=0,compute=Tr
             description = "The minimum distance to the coast for each point in the domain."
             )
         
-        angle_ds["angle_interp"] = angle_ds["angle_interp"].assign_attrs(
-            units = "degrees",
-            long_name = "Interpolated coastline orientation",
-            description = "The angle of dominant coastline orientation in degrees from North. Points with a dominant north-south coastline with ocean to the east will have an angle of 0 degrees. The dominant coastline for each point is determined by the weighted mean of the angles between that point and all coastline points in the domain. The weighting function is an inverse parabola to distance R, then decreases by distance**4. The weights are set to zero at a distance of 2000 km, and are undefined at the coast, where linear interpolation is then done."
-            )
-        
-        angle_ds["variance_interp"] = angle_ds["variance_interp"].assign_attrs(
-            units = "[0,1]",
-            long_name = "Interpolated variance of coastline angles",
-            description = "For each point, the variance of the coastline angles in the domain. This is a measure of how many coastlines are influencing a given point. A value of 0 indicates that coastlines are generally in agreement, and a value of 1 indicates that the point is influenced by coastlines in all directions. The variance is undefined at the coast, and here the variance is interpolated across the coastline."
-            )
+        #Do the interpolation across the coastline
+        if interp_over_coastline:
+            angle_ds = interpolate_angles(angle_ds)
+            angle_ds = interpolate_variance(angle_ds)
+
+            angle_ds["angle_interp"] = angle_ds["angle_interp"].assign_attrs(
+                units = "degrees",
+                long_name = "Interpolated coastline orientation",
+                description = "The angle of dominant coastline orientation in degrees from North. Points with a dominant north-south coastline with ocean to the east will have an angle of 0 degrees. The dominant coastline for each point is determined by the weighted mean of the angles between that point and all coastline points in the domain. The weighting function is an inverse parabola to distance R, then decreases by distance**4. The weights are set to zero at a distance of 2000 km, and are undefined at the coast, where linear interpolation is then done."
+                )
+            
+            angle_ds["variance_interp"] = angle_ds["variance_interp"].assign_attrs(
+                units = "[0,1]",
+                long_name = "Interpolated variance of coastline angles",
+                description = "For each point, the variance of the coastline angles in the domain. This is a measure of how many coastlines are influencing a given point. A value of 0 indicates that coastlines are generally in agreement, and a value of 1 indicates that the point is influenced by coastlines in all directions. The variance is undefined at the coast, and here the variance is interpolated across the coastline."
+                )
         
         angle_ds = angle_ds.assign_attrs(
             description = "Dataset of coastline angles and variance",
@@ -1085,19 +1125,34 @@ def get_coastline_angle_kernel(lsm=None,R=20,latlon_chunk_size=10,k=0,compute=Tr
             raise AttributeError("If not computing the angles, path_to_load needs to be specified")
 
     if save:
-        angle_ds.to_netcdf(path_to_save)
+        angle_ds.to_zarr(path_to_save,mode="w")
 
     if smooth:
         angle_ds["angle_interp"] = smooth_angles(angle_ds["angle_interp"],sigma)
 
     return angle_ds
 
-def interpolate_angles(angle_ds):
+def interpolate_angles(angle_ds, restrict_to_coast=False):
 
     """
     From a dataset of coastline angles, interpolate across the coastline.
 
     This is used because the result of get_coastline_angle_kernel() is not defined along the coastline.
+
+    Parameters
+    ----------
+    angle_ds : xarray.Dataset
+        Dataset containing mean_abs, mean_angles and coast variables.
+    restrict_to_coast : bool, optional
+        If False (default), interpolated values are computed and kept everywhere (matching the
+        original get_coastline_angle_kernel() behaviour, where NaNs only occur in a thin coastline
+        band anyway). If True, interpolated values are only kept where angle_ds.coast==1, and set to
+        NaN everywhere else. This matters for get_coastline_angle_kernel_global(), where NaNs can also
+        occur over large regions with no coastline within the effective cutoff distance (e.g. tiles
+        with no coastline at all, or interior/open-ocean pixels beyond r_eff) - for these points,
+        scipy.interpolate.griddata() would otherwise fill in physically meaningless values blended
+        from distant, unrelated coastlines. Restricting to coast==1 preserves the original intent of
+        only filling in the thin undefined band directly at the coastline.
     """
 
     xx,yy = np.meshgrid(angle_ds.lon,angle_ds.lat)
@@ -1109,23 +1164,41 @@ def interpolate_angles(angle_ds):
     xx_rav, yy_rav = xx.ravel(), yy.ravel()
     xxv = xx_rav[valid]
     yyv = yy_rav[valid]
-    interpolated_angles = scipy.interpolate.griddata(np.stack([xxv, yyv]).T, points_valid, (xx, yy), method="linear").reshape(xx.shape) 
+
+    if restrict_to_coast:
+        coast_mask = (angle_ds.coast.values==1)
+        target_xx = xx[coast_mask]
+        target_yy = yy[coast_mask]
+        interpolated_at_coast = scipy.interpolate.griddata(
+            np.stack([xxv, yyv]).T, points_valid, (target_xx, target_yy), method="linear")
+        interpolated_angles = np.full(xx.shape, np.nan, dtype=np.complex128)
+        interpolated_angles[coast_mask] = interpolated_at_coast
+    else:
+        interpolated_angles = scipy.interpolate.griddata(np.stack([xxv, yyv]).T, points_valid, (xx, yy), method="linear").reshape(xx.shape) 
 
     interpolated_angles = da.rad2deg(da.angle(interpolated_angles))
     interpolated_angle_da = xr.DataArray(interpolated_angles - 90,coords={"lat":angle_ds.lat,"lon":angle_ds.lon})
     interpolated_angle_da = xr.where(interpolated_angle_da < 0, interpolated_angle_da+360, interpolated_angle_da)  
 
     angle_ds = angle_ds.drop_vars(["mean_abs","mean_angles"])
-    angle_ds["angle_interp"] = interpolated_angle_da
+    angle_ds["angle_interp"] = xr.where(angle_ds.coast==1,interpolated_angle_da,angle_ds["angle"])
 
     return angle_ds
 
-def interpolate_variance(angle_ds):
+def interpolate_variance(angle_ds, restrict_to_coast=False):
 
     """
     From a dataset of coastline variance, interpolate across the coastline.
 
     This is used because the result of get_coastline_angle_kernel() is not defined along the coastline.
+
+    Parameters
+    ----------
+    angle_ds : xarray.Dataset
+        Dataset containing variance and coast variables.
+    restrict_to_coast : bool, optional
+        See interpolate_angles(). If True, interpolated values are only kept where angle_ds.coast==1,
+        and set to NaN everywhere else.
     """
 
     xx,yy = np.meshgrid(angle_ds.lon,angle_ds.lat)
@@ -1136,10 +1209,21 @@ def interpolate_variance(angle_ds):
     xx_rav, yy_rav = xx.ravel(), yy.ravel()
     xxv = xx_rav[valid]
     yyv = yy_rav[valid]
-    interpolated_variance = scipy.interpolate.griddata(np.stack([xxv, yyv]).T, points_valid, (xx, yy), method="linear").reshape(xx.shape)     
+
+    if restrict_to_coast:
+        coast_mask = (angle_ds.coast.values==1)
+        target_xx = xx[coast_mask]
+        target_yy = yy[coast_mask]
+        interpolated_at_coast = scipy.interpolate.griddata(
+            np.stack([xxv, yyv]).T, points_valid, (target_xx, target_yy), method="linear")
+        interpolated_variance = np.full(xx.shape, np.nan)
+        interpolated_variance[coast_mask] = interpolated_at_coast
+    else:
+        interpolated_variance = scipy.interpolate.griddata(np.stack([xxv, yyv]).T, points_valid, (xx, yy), method="linear").reshape(xx.shape)     
+
     interpolated_variance_da = xr.DataArray(interpolated_variance,dims=angle_ds.dims,coords=angle_ds.coords)
 
-    angle_ds["variance_interp"] = interpolated_variance_da
+    angle_ds["variance_interp"] = xr.where(angle_ds.coast==1,interpolated_variance_da,angle_ds["variance"])
 
     return angle_ds
 
@@ -1248,3 +1332,461 @@ def aus2200_hybrid_height_calc(height_coord="rho"):
     ds.to_zarr("/g/data/ng72/ab4502/sea_breeze_detection/aus2200_z_agl_"+height_coord+".zarr",mode="w")    
 
     return ds
+
+def haversine_dist_bearing(lon1, lat1, lon2, lat2, R=6371.0088):
+
+    """
+    Vectorized haversine great-circle distance and initial bearing between two sets of lon/lat points.
+
+    This is an approximate (spherical-Earth) replacement for pyproj.Geod.inv, intended to be much
+    faster when applied elementwise/vectorized over large arrays (e.g. within a dask map_blocks call),
+    at the cost of ellipsoidal accuracy (which is not required here, since results already feed into
+    an approximate inverse-distance weighting scheme).
+
+    Parameters
+    ----------
+    lon1, lat1 : array_like
+        Longitude/latitude of the first set of points, in degrees.
+    lon2, lat2 : array_like
+        Longitude/latitude of the second set of points, in degrees.
+    R : float, optional
+        Radius of the Earth in km. Default is the mean radius 6371.0088 km.
+
+    Returns
+    -------
+    complex array_like
+        Distance (km) multiplied by exp(i*bearing), where bearing is the initial bearing (radians,
+        clockwise from north) from point 1 to point 2. This matches the convention used by calc_dist()
+        in get_coastline_angle_kernel().
+    """
+
+    lon1r = np.deg2rad(lon1)
+    lat1r = np.deg2rad(lat1)
+    lon2r = np.deg2rad(lon2)
+    lat2r = np.deg2rad(lat2)
+
+    dlon = lon2r - lon1r
+    dlat = lat2r - lat1r
+
+    a = np.sin(dlat/2)**2 + np.cos(lat1r) * np.cos(lat2r) * np.sin(dlon/2)**2
+    c = 2 * np.arctan2(np.sqrt(a), np.sqrt(1-a))
+    d = R * c
+
+    bearing = np.arctan2(
+        np.sin(dlon) * np.cos(lat2r),
+        np.cos(lat1r) * np.sin(lat2r) - np.sin(lat1r) * np.cos(lat2r) * np.cos(dlon)
+        )
+
+    return d * np.exp(1j * bearing)
+
+def solve_effective_cutoff(R, p=4, slope=-1, threshold=1e-3):
+
+    """
+    Analytically solve for the effective cutoff distance (km) beyond which get_weights() returns
+    values below a given threshold, using the outer (x>R) branch of the weighting function:
+        y = m1 * (x/R)**(-p), with m1 = -slope/p
+
+    Solving y(r_eff) = threshold for r_eff gives:
+        r_eff = R * (m1/threshold)**(1/p)
+
+    Parameters
+    ----------
+    R : float
+        The distance (km) at which the weighting function changes from 1/p to 1/q (see get_weights).
+    p : float, optional
+        Inverse power used to decrease weights after distance R. Default is 4.
+    slope : float, optional
+        Slope of the weighting function at x=R. Default is -1.
+    threshold : float, optional
+        The weight value below which contributions are considered negligible. Default is 1e-3.
+
+    Returns
+    -------
+    float
+        The effective cutoff distance (km).
+    """
+
+    m1 = -slope/p
+    r_eff = R * (m1/threshold)**(1/p)
+
+    return r_eff
+
+def estimate_k(dx_km, r_eff, safety_factor=3, max_k=1000, min_k=50):
+
+    """
+    Estimate a reasonable number of nearest coastline points (k) to use in get_coastline_angle_kernel(),
+    based on the expected number of coastline points within the effective weighting cutoff distance
+    (r_eff), rather than scaling naively with grid spacing alone.
+
+    Since a coastline is approximately a 1D curve, the number of coastline grid points per km of
+    coastline is roughly 1/dx_km. The number of coastline points expected within a radius r_eff is
+    then approximately (1/dx_km) * r_eff, inflated by a safety factor to account for non-straight/
+    curved coastlines, and bounded by [min_k, max_k] to guard against degenerate or excessive values.
+
+    Parameters
+    ----------
+    dx_km : float
+        Approximate grid spacing in km.
+    r_eff : float
+        Effective cutoff distance (km), e.g. from solve_effective_cutoff().
+    safety_factor : float, optional
+        Multiplicative safety factor to account for coastline curvature. Default is 3.
+    max_k : int, optional
+        Upper bound on k, to bound memory usage regardless of resolution. Default is 1000.
+    min_k : int, optional
+        Lower bound on k. Default is 50.
+
+    Returns
+    -------
+    int
+        Estimated value of k.
+    """
+
+    coastline_points_per_km = 1 / dx_km
+    k = int(coastline_points_per_km * r_eff * safety_factor)
+    k = int(np.clip(k, min_k, max_k))
+
+    return k
+
+def _get_tile_bounds(lon_min, lon_max, lat_min, lat_max, tile_size=10):
+
+    """
+    Generate a list of (lon_slice, lat_slice) tuples tiling the domain [lon_min,lon_max] x
+    [lat_min,lat_max] into tile_size x tile_size degree boxes.
+    """
+
+    lon_edges = np.arange(lon_min, lon_max, tile_size)
+    lat_edges = np.arange(lat_min, lat_max, tile_size)
+
+    tiles = []
+    for lo in lon_edges:
+        for la in lat_edges:
+            lon_slice = slice(lo, min(lo+tile_size, lon_max))
+            lat_slice = slice(la, min(la+tile_size, lat_max))
+            tiles.append((lon_slice, lat_slice))
+
+    return tiles
+
+def _compute_coastline_angle_tile(lsm_tile, core_lon_slice, core_lat_slice, R, k, latlon_chunk_size, r_eff):
+
+    """
+    Compute coastline angle/variance/min-distance fields for a single tile+buffer land-sea mask
+    (lsm_tile), then crop the result to the tile's core (non-buffered) region.
+
+    If the tile (including its buffer) contains no coastline (i.e. is entirely land or entirely sea),
+    NaNs are written for the core region instead of computing distances - these will later be filled in
+    by a global interpolation step (interpolate_angles/interpolate_variance) using nearby valid tiles.
+
+    If the tile contains a mix of land and sea but find_boundaries() still yields no coastline points,
+    this indicates a bug and an error is raised.
+
+    Returns an xr.Dataset (cropped to the core tile) with variables: mean_abs, mean_angles, variance,
+    coast, min_coast_dist.
+    """
+
+    lon = lsm_tile.lon.values
+    lat = lsm_tile.lat.values
+
+    coast_label = find_boundaries(lsm_tile.values)*1
+    land_label = lsm_tile.values
+
+    has_land = np.any(land_label==1)
+    has_sea = np.any(land_label==0)
+    n_coast = coast_label.sum()
+
+    core = dict(lon=core_lon_slice, lat=core_lat_slice)
+
+    if n_coast == 0:
+        if has_land and has_sea:
+            raise RuntimeError(
+                "Tile contains both land and sea pixels but find_boundaries() found no coastline. "
+                "This likely indicates a bug (e.g. an isolated single-pixel island/strait at the tile edge)."
+                )
+        #Pure land or pure sea tile: no coastline influence computable within this tile+buffer.
+        #Write NaNs for the core region; these get filled in later via global interpolation.
+        nan_da = xr.DataArray(
+            np.full((len(lat), len(lon)), np.nan, dtype=np.float32),
+            coords={"lat":lat, "lon":lon})
+        coast_da = xr.DataArray(coast_label, coords={"lat":lat, "lon":lon})
+        tile_ds = xr.Dataset({
+            "mean_abs": nan_da,
+            "mean_angles": nan_da,
+            "variance": nan_da,
+            "coast": coast_da,
+            "min_coast_dist": nan_da,
+            })
+        return tile_ds.sel(**core)
+
+    xx, yy = np.meshgrid(lon, lat)
+    xx = xx.astype(np.float32)
+    yy = yy.astype(np.float32)
+
+    #NOTE: Tiles are small enough (tile_size + buffer) that plain NumPy broadcasting is used here
+    #instead of dask.array. This avoids building a nested dask task graph (stack/moveaxis/rechunk)
+    #inside what is already a single task submitted to the distributed client - that nesting was
+    #observed to generate large numbers of small transpose/rechunk tasks for little benefit, since
+    #the result is immediately computed anyway. latlon_chunk_size is therefore unused in this tiled
+    #path (retained as a parameter for API/signature consistency with get_coastline_angle_kernel).
+
+    if k == 0:
+        xl, yl = np.where(coast_label)
+        yy_t = yy[xl, yl]          #shape (n_coast,)
+        xx_t = xx[xl, yl]          #shape (n_coast,)
+        #Broadcast coastline points (axis 0) against the full tile grid (axes 1,2)
+        xx_t_rep = xx_t[:, None, None]
+        yy_t_rep = yy_t[:, None, None]
+        xx_rep = xx[None, :, :]
+        yy_rep = yy[None, :, :]
+    else:
+        coast_x, coast_y = np.where(coast_label)
+        coast_lon = lon[coast_y]
+        coast_lat = lat[coast_x]
+        coast_X = np.array([coast_lat, coast_lon]).T
+        k_eff = min(k, coast_X.shape[0])
+        coast_kdt = scipy.spatial.KDTree(coast_X)
+        _, coast_ind = coast_kdt.query(np.array([yy.flatten(), xx.flatten()]).T, k_eff)
+        if k_eff == 1:
+            coast_ind = coast_ind[:, None]
+        target_lon_coast = coast_lon[coast_ind.reshape((lat.shape[0], lon.shape[0]) + (k_eff,))]
+        target_lat_coast = coast_lat[coast_ind.reshape((lat.shape[0], lon.shape[0]) + (k_eff,))]
+
+        #Move the k dimension to the front: (k_eff, n_lat, n_lon)
+        xx_t_rep = np.moveaxis(target_lon_coast, -1, 0)
+        yy_t_rep = np.moveaxis(target_lat_coast, -1, 0)
+        xx_rep = xx[None, :, :]
+        yy_rep = yy[None, :, :]
+
+    stack = haversine_dist_bearing(xx_t_rep, yy_t_rep, xx_rep, yy_rep).astype(np.complex64)
+    del xx_t_rep, yy_t_rep, yy_rep, xx_rep
+
+    stack_abs = np.abs(stack).astype(np.float32)
+
+    weights = get_weights(stack_abs, p=4, q=2, R=R, slope=-1)#, r=r_eff)
+
+    mean_angles_c = np.mean((weights*stack), axis=0)
+    mean_abs = np.abs(mean_angles_c)
+    mean_angles = np.angle(mean_angles_c)
+    mean_angles = np.where(land_label==1, (mean_angles+np.pi) % (2*np.pi), mean_angles % (2*np.pi))
+
+    total_weight = np.sum(weights, axis=0)
+    variance = (1 - np.abs(np.sum((weights/total_weight) * (stack / stack_abs), axis=0)))
+    min_coast_dist = stack_abs.min(axis=0)
+    del stack, weights, total_weight, stack_abs
+
+    #get_weights() returns 0 (not NaN) for distances beyond r_eff. If a pixel's k nearest coastline
+    #points (or, for k=0, ALL coastline points in the tile) are beyond r_eff, every weight for that
+    #pixel is 0, so mean_angles_c (an unnormalized weighted sum, i.e. not divided by total_weight)
+    #comes out as exactly 0 rather than NaN. That would otherwise look like a valid (but meaningless)
+    #zero-magnitude/zero-angle result, and would NOT be excluded by the ~np.isnan() mask used in
+    #interpolate_angles()/interpolate_variance(), silently polluting the global griddata interpolation
+    #with bogus points. Explicitly mask these out as NaN here, so they get properly filled in later via
+    #global interpolation instead (consistent with how variance already naturally becomes NaN via 0/0).
+    if k is None:
+        no_coast_in_range = min_coast_dist > r_eff
+        mean_abs = np.where(no_coast_in_range, np.nan, mean_abs)
+        mean_angles = np.where(no_coast_in_range, np.nan, mean_angles)
+        variance = np.where(no_coast_in_range, np.nan, variance)
+
+    tile_ds = xr.Dataset({
+        "mean_abs": xr.DataArray(mean_abs, coords={"lat":lat, "lon":lon}),
+        "mean_angles": xr.DataArray(mean_angles, coords={"lat":lat, "lon":lon}),
+        "variance": xr.DataArray(variance, coords={"lat":lat, "lon":lon}),
+        "coast": xr.DataArray(coast_label, coords={"lat":lat, "lon":lon}),
+        "min_coast_dist": xr.DataArray(min_coast_dist, coords={"lat":lat, "lon":lon}),
+        })
+
+    return tile_ds.sel(**core)
+
+def get_coastline_angle_kernel_global(lsm, zarr_path, R=20, tile_size=10, k=None, latlon_chunk_size=10,
+                                       threshold=1e-3, safety_factor=3, max_k=1000, min_k=50,
+                                       client=None, smooth=False, sigma=4):
+
+    """
+    Memory- and compute-efficient version of get_coastline_angle_kernel(), designed for very large
+    (e.g. global, 4km resolution) land-sea masks. Processes the domain in tile_size x tile_size degree
+    tiles (each with a buffer sized to the effective weighting cutoff distance), computes coastline
+    angle/variance/min-distance fields per tile in parallel (via a dask distributed Client, e.g. inside
+    a single large PBS job), and writes results into a pre-allocated zarr store using region writes.
+
+    After all tiles are processed, a single global interpolation step (using scipy.interpolate.griddata,
+    as in interpolate_angles()/interpolate_variance()) fills in points left undefined at/near coastlines
+    and within tiles that had no coastline at all.
+
+    The function works as follow:
+    1. Calculate the effective cutoff distance (r_eff) based on R, p, slope, and threshold, where the distance no longer contributes significantly to the weighting function.
+    2. Estimate the number of nearest coastline points (k) to use based on the grid spacing and r_eff, unless k is explicitly provided.
+    3. Divide the domain into tiles of size tile_size x tile_size degrees, with a buffer around each tile to account for the effective cutoff distance.
+    4. For each tile, compute the coastline angle/variance/min-distance fields using _compute_coastline_angle_tile(), and write the results to the pre-allocated zarr store at zarr_path.
+    5. After all tiles are processed, read the zarr store back into an xarray.Dataset and perform global interpolation to fill in any undefined coastline points.
+
+    Parameters
+    ----------
+    lsm : xarray.DataArray
+        Binary global (or large-domain) land-sea mask with "lat" and "lon" coordinates.
+    zarr_path : str
+        Path to write the output zarr store to.
+    R : float, optional
+        Distance (km) at which the weighting function changes from 1/p to 1/q. Default is 20.
+    tile_size : float, optional
+        Size (degrees) of each lat/lon tile. Default is 10.
+    k : int or None, optional
+        Number of nearest coastline points to use per tile. k=0 uses all coastline points within the
+        tile+buffer. k=None (default) estimates k automatically based on coastline point density and
+        the effective cutoff distance (see estimate_k()). An integer value overrides both.
+    latlon_chunk_size : int, optional
+        Chunk size over lat/lon for the per-tile dask computation. Default is 10.
+    threshold : float, optional
+        Weight threshold used to solve for the effective cutoff distance (see solve_effective_cutoff()).
+        Default is 1e-3.
+    safety_factor, max_k, min_k : see estimate_k().
+    client : dask.distributed.Client, optional
+        An existing dask distributed client to submit tile tasks to. If None, tiles are processed
+        serially in-process (useful for testing on small domains).
+    smooth : bool, optional
+        Whether to smooth the final interpolated angle field with a Gaussian filter. Default is False.
+    sigma : float, optional
+        Sigma for the Gaussian smoothing filter, if smooth is True. Default is 4.
+
+    Returns
+    -------
+    xarray.Dataset
+        The final dataset, as read back from the zarr store at zarr_path, with the same variables as
+        get_coastline_angle_kernel(): angle, variance, coast, min_coast_dist, angle_interp,
+        variance_interp.
+
+    Notes
+    -----
+    - Tile buffers are sized using the effective cutoff distance at the equator (worst case in degrees),
+      since this method is not intended to handle polar distortion specially.
+    - Zarr chunking is aligned to tile boundaries to avoid concurrent write conflicts between tiles.
+    """
+
+    assert np.isin([0,1], np.unique(lsm)).all(), "Land-sea mask must be binary"
+    warnings.simplefilter("ignore")
+
+    #IMPORTANT: Force lsm into memory (plain NumPy-backed) up front. If lsm is still a dask-backed
+    #DataArray (e.g. loaded via open_dataset/open_zarr with chunks), then every lsm.sel(...) +
+    #.values call inside _process_and_write_tile/_compute_coastline_angle_tile - which run as a
+    #single task already submitted to the distributed client - would trigger a *nested* dask compute
+    #on the original chunked array, spawning many small "getitem"/"finalize" tasks per tile. Loading
+    #once here (a single, one-off compute) avoids that entirely, since all per-tile slicing then
+    #becomes plain in-memory NumPy indexing with no associated dask tasks.
+    if hasattr(lsm.data, "dask"):
+        print("INFO: lsm is dask-backed, calling .load() once before tiling to avoid nested per-tile dask graphs")
+        lsm = lsm.load()
+
+    lon = lsm.lon.values
+    lat = lsm.lat.values
+    dx_deg = np.abs(lon[1]-lon[0])
+    dx_km = dx_deg * 100 #Approx km per degree at equator
+
+    r_eff = solve_effective_cutoff(R, p=4, slope=-1, threshold=threshold)
+    buffer_deg = r_eff / 100 #Approx degrees per km at equator (worst case)
+
+    if k is None:
+        k = estimate_k(dx_km, r_eff, safety_factor=safety_factor, max_k=max_k, min_k=min_k)
+        print(f"INFO: k not specified, using k={k} based on coastline density within r_eff={r_eff:.1f} km")
+
+    lon_min, lon_max = float(lon.min()), float(lon.max())
+    lat_min, lat_max = float(lat.min()), float(lat.max())
+    tile_bounds = _get_tile_bounds(lon_min, lon_max, lat_min, lat_max, tile_size=tile_size)
+
+    #Pre-allocate the zarr store with NaN-filled template data, chunked to match tile boundaries
+    tile_n_lon = int(np.round(tile_size / dx_deg))
+    tile_n_lat = int(np.round(tile_size / dx_deg))
+    template = xr.Dataset({
+        "mean_abs": xr.DataArray(da.full((len(lat), len(lon)), np.nan, dtype=np.float32,
+                                          chunks=(tile_n_lat, tile_n_lon)), coords={"lat":lat, "lon":lon}),
+        "mean_angles": xr.DataArray(da.full((len(lat), len(lon)), np.nan, dtype=np.float32,
+                                             chunks=(tile_n_lat, tile_n_lon)), coords={"lat":lat, "lon":lon}),
+        "variance": xr.DataArray(da.full((len(lat), len(lon)), np.nan, dtype=np.float32,
+                                          chunks=(tile_n_lat, tile_n_lon)), coords={"lat":lat, "lon":lon}),
+        "coast": xr.DataArray(da.zeros((len(lat), len(lon)), dtype=np.int8,
+                                        chunks=(tile_n_lat, tile_n_lon)), coords={"lat":lat, "lon":lon}),
+        "min_coast_dist": xr.DataArray(da.full((len(lat), len(lon)), np.nan, dtype=np.float32,
+                                                chunks=(tile_n_lat, tile_n_lon)), coords={"lat":lat, "lon":lon}),
+        })
+    template.to_zarr(zarr_path, compute=False, mode="w")
+    print(f"INFO: Pre-allocating zarr store at {zarr_path} with tile chunks of {tile_n_lat} x {tile_n_lon} pixels")
+
+    def _process_and_write_tile(lon_slice, lat_slice, lsm):
+        buf_lon_slice = slice(lon_slice.start - buffer_deg, lon_slice.stop + buffer_deg)
+        buf_lat_slice = slice(lat_slice.start - buffer_deg, lat_slice.stop + buffer_deg)
+        lsm_tile = lsm.sel(lon=buf_lon_slice, lat=buf_lat_slice)
+
+        if lsm_tile.lon.size == 0 or lsm_tile.lat.size == 0:
+            return None
+
+        tile_ds = _compute_coastline_angle_tile(
+            lsm_tile, lon_slice, lat_slice, R=R, k=k, latlon_chunk_size=latlon_chunk_size, r_eff=r_eff)
+
+        if tile_ds.lon.size == 0 or tile_ds.lat.size == 0:
+            return None
+
+        lon_idx = np.searchsorted(lon, tile_ds.lon.values)
+        lat_idx = np.searchsorted(lat, tile_ds.lat.values)
+        region = {
+            "lon": slice(int(lon_idx[0]), int(lon_idx[-1])+1),
+            "lat": slice(int(lat_idx[0]), int(lat_idx[-1])+1),
+            }
+        tile_ds.to_zarr(zarr_path, region=region)
+        return True
+
+    if client is not None:
+        #Scatter lsm once so it isn't re-serialized/re-sent with every task submission
+        [lsm_future] = client.scatter([lsm], broadcast=True)
+        futures = [client.submit(_process_and_write_tile, lon_slice, lat_slice, lsm_future)
+                   for lon_slice, lat_slice in tile_bounds]
+        client.gather(futures)
+    else:
+        for lon_slice, lat_slice in tile_bounds:
+            _process_and_write_tile(lon_slice, lat_slice, lsm)
+
+    #Global interpolation step: fill in undefined (NaN) points across the coastline and within
+    #tiles that had no coastline, using scipy.interpolate.griddata over the full (small, 2D) arrays.
+    angle_ds = xr.open_zarr(zarr_path)
+
+    angle_da = xr.DataArray(np.rad2deg(angle_ds["mean_angles"].values) - 90,
+                             coords={"lat":lat, "lon":lon})
+    angle_da = xr.where(angle_da < 0, angle_da+360, angle_da)
+    angle_ds["angle"] = angle_da
+
+    #restrict_to_coast=True: only fill in angle_interp/variance_interp at coast==1 pixels (matching
+    #the original intent of interpolating across the thin undefined coastline band), rather than at
+    #every NaN pixel - which here would also include whole tiles with no coastline and interior/
+    #open-ocean pixels beyond the effective cutoff distance (see _compute_coastline_angle_tile()).
+    angle_ds = interpolate_angles(angle_ds, restrict_to_coast=True)
+    angle_ds = interpolate_variance(angle_ds, restrict_to_coast=True)
+
+    angle_ds["angle"] = angle_ds["angle"].assign_attrs(
+        units="degrees",
+        long_name="Angle of coastline orientation",
+        description="The angle of dominant coastline orientation in degrees from North, computed via tiled processing for large/global domains."
+        )
+    angle_ds["variance"] = angle_ds["variance"].assign_attrs(
+        units="[0,1]",
+        long_name="Variance of coastline angles"
+        )
+    angle_ds["coast"] = angle_ds["coast"].assign_attrs(
+        units="[0,1]",
+        long_name="Coastline mask"
+        )
+    angle_ds["min_coast_dist"] = angle_ds["min_coast_dist"].assign_attrs(
+        units="km",
+        long_name="Minimum distance to the coast"
+        )
+    angle_ds = angle_ds.assign_attrs(
+        description="Dataset of coastline angles and variance, computed via tiled processing for large/global domains",
+        R_km=str(R),
+        k=str(k),
+        r_eff_km=str(r_eff),
+        tile_size_deg=str(tile_size)
+        )
+
+    if smooth:
+        angle_ds["angle_interp"] = smooth_angles(angle_ds["angle_interp"], sigma)
+
+    angle_ds[["angle","variance","coast","min_coast_dist","angle_interp","variance_interp"]].to_zarr(
+        zarr_path, mode="a")
+
+    return angle_ds
