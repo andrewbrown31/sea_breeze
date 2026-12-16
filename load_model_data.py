@@ -898,7 +898,7 @@ def get_coastline_angle_kernel(
     path_to_load : str, optional
         File path to previous output that can be loaded if compute is False.
     save : bool, default=False
-        Whether to save the computed angles output if compute is True.
+        Whether to save the computed angles output as a zarr directory if compute is True.
     path_to_save : str, optional
         File path to save output if save is True.
     lat_slice : slice or array-like, optional
