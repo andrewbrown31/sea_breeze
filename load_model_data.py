@@ -971,15 +971,36 @@ def get_coastline_angle_kernel(
                 k = int(1000 * (25/dx))
                 print(f"INFO: k not specified, using k={k} based on grid spacing of {dx} km")
 
-            #Define coastline lat lon points from the coastline mask and define NN lookup
+            #Define coastline lat lon points from the coastline mask and define NN lookup using sklearn BallTree with haversine metric
             coast_x, coast_y = np.where(coast_label)
             coast_lon = lon[coast_y].astype(np.float32)
             coast_lat = lat[coast_x].astype(np.float32)
             coast_X = np.array([coast_lat, coast_lon]).T
             coast_balltree = sklearn.neighbors.BallTree(np.deg2rad(coast_X),metric="haversine")
-            _,coast_ind = coast_balltree.query(np.deg2rad(np.array([yy.flatten(),xx.flatten()]).T), k)
-            target_lon_coast = coast_lon[coast_ind.reshape((lat.shape[0],lon.shape[0])+(k,))]
-            target_lat_coast = coast_lat[coast_ind.reshape((lat.shape[0],lon.shape[0])+(k,))]        
+
+            #Query the k nearest coastline points for each point in the domain using the BallTree. Use dask map_blocks to issues with very large arrays. 
+            print(f"INFO: Querying the {k} nearest coastline points for each point in the domain using a BallTree...")
+            def query_block(block, tree, k):
+                return tree.query(block, k, return_distance=False)
+
+            X = np.deg2rad(
+                        np.array(
+                            [yy.flatten(),xx.flatten()]).T
+                    )
+            X_da = da.from_array(X, chunks=(50000, X.shape[1]))
+            coast_ind = X_da.map_blocks(
+                query_block,
+                tree=coast_balltree,
+                k=k,
+                chunks=(X_da.chunks[0], (k,)),
+                dtype=np.int64
+            )
+            coast_ind_3d = coast_ind.reshape((lat.shape[0], lon.shape[0], k))
+
+            #Get the target coastline points for each point in the domain
+            target_lon_coast = da.from_array(coast_lon)[coast_ind_3d.ravel()].reshape(coast_ind_3d.shape)
+            target_lat_coast = da.from_array(coast_lat)[coast_ind_3d.ravel()].reshape(coast_ind_3d.shape)
+            del coast_ind_3d
 
             #Repeat the 2d lat lon array k times.
             yy_rep = da.moveaxis(da.stack([da.from_array(yy)]*k,axis=0),0,-1).rechunk({0:-1,1:-1,2:latlon_chunk_size})
